@@ -86,16 +86,29 @@ impl Folder {
         self.current()
     }
 
-    /// Drops the current file (it was deleted) and returns the one now shown.
-    pub fn remove_current(&mut self) -> Option<&Path> {
-        if self.index < self.files.len() {
-            self.files.remove(self.index);
+    /// Drops `path` (it was deleted) and returns the file that is current afterwards.
+    pub fn remove(&mut self, path: &Path) -> Option<&Path> {
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        let gone = lower(path);
+        if let Some(at) = self.files.iter().position(|p| lower(p) == gone) {
+            self.files.remove(at);
+            if at < self.index {
+                self.index -= 1;
+            }
         }
         if self.index >= self.files.len() {
             self.index = 0;
         }
         self.current()
     }
+}
+
+/// Following such a link would sign in to a server the user never chose.
+fn leads_to_network(link: &Path) -> bool {
+    std::fs::read_link(link).map_or(true, |target| {
+        let target = target.to_string_lossy();
+        target.starts_with(r"\\") && !target.starts_with(r"\\?\") || target.starts_with(r"\\?\UNC")
+    })
 }
 
 fn list(dir: &Path) -> Vec<PathBuf> {
@@ -107,7 +120,7 @@ fn list(dir: &Path) -> Vec<PathBuf> {
         // `file_type` comes from the listing itself; links are followed only when needed.
         .filter(|e| is_picture(Path::new(&e.file_name())))
         .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => e.path().is_file(),
+            Ok(t) if t.is_symlink() => !leads_to_network(&e.path()) && e.path().is_file(),
             Ok(t) => t.is_file(),
             Err(_) => false,
         })

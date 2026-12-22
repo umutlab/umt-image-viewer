@@ -6,7 +6,10 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
+    WIN32_ERROR,
+};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
@@ -61,8 +64,25 @@ impl Format {
     }
 }
 
+/// How a picture is written.
+#[derive(Debug, Clone, Copy)]
+pub struct Output {
+    pub format: Format,
+    /// JPEG quality from 0 to 1.
+    pub quality: f32,
+    /// Whether capture details such as date, camera and location are carried over.
+    pub keep_details: bool,
+}
+
 /// Applies `ops` to the picture at `src` and stores the result at `dst`.
-pub fn save(src: &Path, ops: &[Op], dst: &Path, format: Format, quality: f32) -> Result<()> {
+pub fn save(src: &Path, ops: &[Op], dst: &Path, output: Output) -> Result<()> {
+    // Writing through a link changes the file it leads to, not the link.
+    let target = dst
+        .is_symlink()
+        .then(|| dst.canonicalize())
+        .transpose()?
+        .unwrap_or_else(|| dst.to_path_buf());
+    let dst = target.as_path();
     let temp = TempFile::create(dst)?;
     {
         let source = Source::open(src)?;
@@ -70,7 +90,7 @@ pub fn save(src: &Path, ops: &[Op], dst: &Path, format: Format, quality: f32) ->
             return Err(ViewerError::MultiPage);
         }
         let pixels = render_full(&source, ops)?;
-        write_file(&pixels, &temp.path, format, quality, Some(&source))?;
+        write_file(&pixels, &temp.path, output, Some(&source))?;
         // `source` closes here; the original must not be open while it is replaced.
     }
     temp.commit(dst)
@@ -83,9 +103,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Writes pixels without any source file, replacing `dst`.
 pub fn encode(pixels: &Pixels, dst: &Path, format: Format, quality: f32) -> Result<()> {
     let temp = TempFile::create(dst)?;
-    write_file(pixels, &temp.path, format, quality, None)?;
+    let output = Output {
+        format,
+        quality,
+        keep_details: false,
+    };
+    write_file(pixels, &temp.path, output, None)?;
     temp.commit(dst)
 }
+
+/// Errors that mean "this file system can not do that", as opposed to "not now".
+const REPLACE_UNSUPPORTED: [WIN32_ERROR; 3] = [
+    ERROR_INVALID_FUNCTION,
+    ERROR_NOT_SUPPORTED,
+    ERROR_INVALID_PARAMETER,
+];
 
 /// Deletes itself unless committed.
 struct TempFile {
@@ -129,13 +161,24 @@ impl TempFile {
                     None,
                 )
             };
-            if replaced.is_ok() {
-                return Ok(());
+            match replaced {
+                Ok(()) => return Ok(()),
+                // Some network and USB file systems lack ReplaceFile; a rename is atomic too.
+                Err(e)
+                    if REPLACE_UNSUPPORTED
+                        .iter()
+                        .any(|c| c.to_hresult() == e.code()) => {}
+                // Windows may fail after the old file is already gone; then only the new one is left.
+                Err(_) if !dst.exists() => {}
+                Err(e) => return Err(e.into()),
             }
-            // Some network and USB file systems do not support ReplaceFile; a rename is atomic too.
         }
-        std::fs::rename(&self.path, dst)?;
-        Ok(())
+        let moved = std::fs::rename(&self.path, dst);
+        if moved.is_err() && !dst.exists() {
+            // Last copy of the picture: leave it on disk under its temporary name.
+            std::mem::forget(self);
+        }
+        Ok(moved?)
     }
 }
 
@@ -146,13 +189,12 @@ impl Drop for TempFile {
     }
 }
 
-fn write_file(
-    pixels: &Pixels,
-    path: &Path,
-    format: Format,
-    quality: f32,
-    source: Option<&Source>,
-) -> Result<()> {
+fn write_file(pixels: &Pixels, path: &Path, output: Output, source: Option<&Source>) -> Result<()> {
+    let Output {
+        format,
+        quality,
+        keep_details,
+    } = output;
     let factory = factory()?;
     let name = HSTRING::from(path.as_os_str());
     // SAFETY: every pointer passed below refers to a live local; interfaces are smart pointers.
@@ -193,7 +235,7 @@ fn write_file(
         if actual != wanted {
             return Err(ViewerError::Unsupported);
         }
-        if let Some(source) = source {
+        if let Some(source) = source.filter(|_| keep_details) {
             copy_details(source, &frame, format);
         }
         write_rows(pixels, &frame, alpha)?;

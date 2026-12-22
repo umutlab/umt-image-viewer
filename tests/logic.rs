@@ -296,8 +296,16 @@ fn folder_is_sorted_naturally_filtered_and_wraps() {
     assert!(f.step(1).unwrap().ends_with("10.jpg"));
     assert!(f.step(1).unwrap().ends_with("1.png"));
     assert!(f.step(-1).unwrap().ends_with("10.jpg"));
-    assert!(f.remove_current().unwrap().ends_with("1.png"));
-    assert_eq!(f.position(), (1, 2));
+    // Deleting another file must not move away from the current one.
+    let other = dir.join("2.jpg");
+    assert!(f.remove(&other).unwrap().ends_with("10.jpg"));
+    assert_eq!(f.position(), (2, 2));
+    assert!(f.remove(&other).unwrap().ends_with("10.jpg"));
+    assert_eq!(f.position(), (2, 2));
+    // Deleting the current one shows the next, here wrapping to the first.
+    let current = f.current().unwrap().to_path_buf();
+    assert!(f.remove(&current).unwrap().ends_with("1.png"));
+    assert_eq!(f.position(), (1, 1));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

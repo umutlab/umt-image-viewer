@@ -5,7 +5,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use umt_image_viewer::codec::{load_full, load_view, read_orientation, read_text_tag};
 use umt_image_viewer::error::ViewerError;
 use umt_image_viewer::pixels::{CropRect, Op, Turn};
-use umt_image_viewer::save::{Format, encode, save};
+use umt_image_viewer::save::{Format, Output, encode, save};
 
 const EXIF_DATE: &str = "/app1/ifd/exif/{ushort=36867}";
 const EXIF_MAKE: &str = "/app1/ifd/{ushort=271}";
@@ -90,7 +90,7 @@ fn colour_profile_is_converted_to_srgb() {
         "swapped primaries must show green, got r={r} g={g}"
     );
     let copy = dir.file("copy.png");
-    save(&path, &[], &copy, Format::Png, 0.9).unwrap();
+    save(&path, &[], &copy, to(Format::Png, 0.9)).unwrap();
     let [_, g, r, _] = pixel(&load_full(&copy, &[]).unwrap(), 9, 9);
     assert!(g > 230 && r < 40, "saved copy keeps the visible colour");
 }
@@ -165,7 +165,7 @@ fn saving_keeps_details_fixes_orientation_and_drops_old_thumbnail() {
         width: 40,
         height: 40,
     });
-    save(&src, &[crop], &dst, Format::Jpeg, 0.9).unwrap();
+    save(&src, &[crop], &dst, to(Format::Jpeg, 0.9)).unwrap();
     assert_eq!(read_text_tag(&dst, EXIF_DATE).as_deref(), Some(DATE));
     assert_eq!(read_text_tag(&dst, EXIF_MAKE).as_deref(), Some("UMTCAM1"));
     assert_eq!(read_orientation(&dst), 1);
@@ -183,10 +183,10 @@ fn transparent_picture_becomes_white_in_jpeg_and_stays_transparent_in_png() {
     let dir = TempDir::new("alpha");
     let src = dir.file("a.png");
     write(&solid(16, 16, [0, 0, 255, 0]), &src);
-    save(&src, &[], &dir.file("b.jpg"), Format::Jpeg, 1.0).unwrap();
+    save(&src, &[], &dir.file("b.jpg"), to(Format::Jpeg, 1.0)).unwrap();
     let [b, g, r, _] = pixel(&load_full(&dir.file("b.jpg"), &[]).unwrap(), 4, 4);
     assert!(b > 250 && g > 250 && r > 250);
-    save(&src, &[], &dir.file("c.png"), Format::Png, 1.0).unwrap();
+    save(&src, &[], &dir.file("c.png"), to(Format::Png, 1.0)).unwrap();
     assert_eq!(
         pixel(&load_full(&dir.file("c.png"), &[]).unwrap(), 4, 4)[3],
         0
@@ -198,7 +198,13 @@ fn overwriting_the_original_works() {
     let dir = TempDir::new("over");
     let path = dir.file("a.jpg");
     write(&halves(80, 40), &path);
-    save(&path, &[Op::Rotate(Turn::Left)], &path, Format::Jpeg, 0.9).unwrap();
+    save(
+        &path,
+        &[Op::Rotate(Turn::Left)],
+        &path,
+        to(Format::Jpeg, 0.9),
+    )
+    .unwrap();
     let p = load_full(&path, &[]).unwrap();
     assert_eq!((p.width, p.height), (40, 80));
     assert_eq!(dir.names(), ["a.jpg"]);
@@ -216,7 +222,12 @@ fn failed_overwrite_leaves_original_and_no_temp_file() {
         .share_mode(1)
         .open(&path)
         .unwrap();
-    let result = save(&path, &[Op::Rotate(Turn::Left)], &path, Format::Jpeg, 0.9);
+    let result = save(
+        &path,
+        &[Op::Rotate(Turn::Left)],
+        &path,
+        to(Format::Jpeg, 0.9),
+    );
     assert!(result.is_err());
     drop(lock);
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -234,7 +245,7 @@ fn invalid_edit_does_not_create_a_file() {
         width: 40,
         height: 40,
     });
-    assert!(save(&path, &[bad], &dir.file("b.png"), Format::Png, 1.0).is_err());
+    assert!(save(&path, &[bad], &dir.file("b.png"), to(Format::Png, 1.0)).is_err());
     assert_eq!(dir.names(), ["a.png"]);
 }
 
@@ -247,10 +258,54 @@ fn overwriting_a_multi_page_file_is_refused() {
     let before = std::fs::read(&path).unwrap();
     let turn = [Op::Rotate(Turn::Left)];
     assert_eq!(
-        save(&path, &turn, &path, Format::Tiff, 1.0),
+        save(&path, &turn, &path, to(Format::Tiff, 1.0)),
         Err(ViewerError::MultiPage)
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    save(&path, &turn, &dir.file("copy.tiff"), Format::Tiff, 1.0).unwrap();
+    save(&path, &turn, &dir.file("copy.tiff"), to(Format::Tiff, 1.0)).unwrap();
     assert_eq!(dir.names(), ["a.tiff", "copy.tiff"]);
+}
+
+fn to(format: Format, quality: f32) -> Output {
+    Output {
+        format,
+        quality,
+        keep_details: true,
+    }
+}
+
+#[test]
+fn details_are_left_out_on_request() {
+    let dir = TempDir::new("private");
+    let (src, dst) = (dir.file("a.jpg"), dir.file("b.jpg"));
+    write(&halves(80, 40), &src);
+    add_exif(&src, 6, b"thumb");
+    let private = Output {
+        keep_details: false,
+        ..to(Format::Jpeg, 0.9)
+    };
+    save(&src, &[], &dst, private).unwrap();
+    assert_eq!(read_text_tag(&dst, EXIF_DATE), None);
+    assert_eq!(read_text_tag(&dst, EXIF_MAKE), None);
+    let bytes = std::fs::read(&dst).unwrap();
+    assert!(!bytes.windows(7).any(|w| w == b"UMTCAM1"));
+    // Still upright: the rotation is in the pixels now.
+    let p = load_full(&dst, &[]).unwrap();
+    assert_eq!((p.width, p.height), (40, 80));
+}
+
+#[test]
+fn overwriting_through_a_link_keeps_the_link() {
+    let dir = TempDir::new("link");
+    let (real, link) = (dir.file("real.png"), dir.file("link.png"));
+    write(&halves(80, 40), &real);
+    if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+        eprintln!("skipped: creating links needs developer mode");
+        return;
+    }
+    let turn = [Op::Rotate(Turn::Left)];
+    save(&link, &turn, &link, to(Format::Png, 1.0)).unwrap();
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let p = load_full(&real, &[]).unwrap();
+    assert_eq!((p.width, p.height), (40, 80));
 }

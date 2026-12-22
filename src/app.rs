@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
@@ -34,7 +36,7 @@ use crate::i18n::{describe, t};
 use crate::loader::{Event, Loader, Request, WM_EVENT};
 use crate::pixels::{Op, Turn};
 use crate::render::{BACKGROUND_GDI, MAX_TEXTURE, Renderer, Scene, first_frame};
-use crate::save::Format;
+use crate::save::{Format, Output};
 use crate::ui::{Button, CROP_BAR, Command, EMPTY_BAR, INTERVALS, RATIOS, VIEW_BAR, arrows, bar};
 use crate::{dialogs, shell};
 
@@ -54,6 +56,12 @@ enum Next {
     Open(PathBuf),
     Slideshow,
     Close,
+}
+
+/// A picture and its edits at the moment a dialog opened.
+struct Edited {
+    path: PathBuf,
+    ops: Vec<Op>,
 }
 
 enum Effect {
@@ -109,6 +117,9 @@ struct App {
     interval: u8,
     /// Placement to restore; present while in full screen.
     windowed: Option<WINDOWPLACEMENT>,
+    /// How many dialogs, menus or window changes are in progress. Their message loops keep
+    /// delivering messages, which must not switch pictures behind the user's back.
+    busy: u32,
 }
 
 thread_local! {
@@ -118,6 +129,12 @@ thread_local! {
 /// Runs `action` on the state. `None` when there is no state or it is already in use.
 fn with_app<R>(action: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(action))
+}
+
+/// Limits DLLs loaded later on to System32, matching the linker flag set in `build.rs`.
+pub fn harden() {
+    // SAFETY: no pointers involved. Failure keeps the Windows default.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
 pub fn run(argument: Option<PathBuf>) {
@@ -178,6 +195,7 @@ fn start(loader: Loader, path: Option<PathBuf>) -> Result<()> {
         slideshow: None,
         interval: 4,
         windowed: None,
+        busy: 0,
     };
     if app.path.is_some()
         && let Some(event) = app.loader.wait(FIRST_PICTURE_WAIT)
@@ -361,6 +379,17 @@ impl App {
         self.view = View::default();
         self.refresh();
         self.update_title();
+        // A cached picture arrives without an event to restart the clock.
+        if self.shown.is_some() && self.take_slide_due() {
+            self.start_slide_timer();
+        }
+    }
+
+    /// Whether the picture on screen already contains every edit.
+    fn is_up_to_date(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|s| s.request.ops == self.ops)
     }
 
     /// Requests whatever the current state needs and is not on screen yet.
@@ -509,14 +538,14 @@ impl App {
                 }
                 self.error = None;
             }
+            // Without the detailed version the screen-sized one simply stays.
+            Err(_) if self.is_up_to_date() => {}
             // A failed edit is taken back, so the picture on screen stays true.
             Err(error) if !self.ops.is_empty() => {
                 self.ops.pop();
                 self.set_status(describe(&error));
                 self.refresh();
             }
-            // Without the detailed version the screen-sized one simply stays.
-            Err(_) if self.shown.is_some() => {}
             Err(error) => self.error = Some(describe(&error)),
         }
         self.update_title();
@@ -528,21 +557,17 @@ impl App {
 
     // ---------------------------------------------------------------- saving
 
-    fn begin_save(&mut self, choice: dialogs::SaveChoice, next: Option<Next>) {
-        let Some(path) = self.path.clone() else {
+    /// `edited` is what the user saw when they chose to save, not what is current by now.
+    fn begin_save(&mut self, edited: Edited, choice: dialogs::SaveChoice, next: Option<Next>) {
+        if self.saving {
             return;
-        };
+        }
         self.saving = true;
         self.after_save = next;
         self.status = Some(t().saving.to_owned());
         self.invalidate();
-        self.loader.save(
-            path,
-            self.ops.clone(),
-            choice.path,
-            choice.format,
-            choice.quality,
-        );
+        self.loader
+            .save(edited.path, edited.ops, choice.path, choice.output);
     }
 
     fn on_saved(&mut self, path: PathBuf, result: Result<()>) -> Option<Effect> {
@@ -559,7 +584,14 @@ impl App {
         self.cache.clear();
         self.shown = None;
         match next {
-            Some(next) => self.proceed(next),
+            Some(next) => {
+                let effect = self.proceed(next);
+                // The new file may belong in the list.
+                if let Some(path) = self.path.clone() {
+                    self.loader.scan_folder(path);
+                }
+                effect
+            }
             None => {
                 self.show_path(path.clone());
                 self.loader.scan_folder(path);
@@ -570,11 +602,21 @@ impl App {
 
     // ---------------------------------------------------------------- navigation
 
+    /// For requests from outside, which can arrive while a dialog is open.
+    fn leave_unless_busy(&mut self, next: Next) -> Option<Effect> {
+        if self.busy > 0 {
+            return None;
+        }
+        self.leave(next)
+    }
+
     /// Starts `next`, asking first when there are unsaved edits.
     fn leave(&mut self, next: Next) -> Option<Effect> {
         if self.saving {
             // Closing or moving on waits until the file is safely written.
-            self.after_save = Some(next);
+            if self.after_save != Some(Next::Close) {
+                self.after_save = Some(next);
+            }
             return None;
         }
         if is_dirty(&self.ops) {
@@ -678,6 +720,10 @@ impl App {
     }
 
     fn on_slide(&mut self) {
+        // Unsaved edits, a running save and open dialogs all belong to the current picture.
+        if self.busy > 0 || self.saving || is_dirty(&self.ops) {
+            return;
+        }
         let loading = self.shown.is_none() && self.error.is_none();
         let Some(slideshow) = &mut self.slideshow else {
             return;
@@ -701,12 +747,7 @@ impl App {
     fn push(&mut self, op: Op) {
         let Some(size) = self.natural() else { return };
         // Edits are validated against the picture they apply to, so wait for a pending one.
-        if self.saving
-            || self
-                .shown
-                .as_ref()
-                .is_some_and(|s| s.request.ops != self.ops)
-        {
+        if self.saving || !self.is_up_to_date() {
             return;
         }
         if op.output_size(size).is_err() {
@@ -750,6 +791,7 @@ impl App {
     /// Commands that only touch the state. Those needing a dialog come back as an effect.
     fn command(&mut self, command: Command) -> Option<Effect> {
         let has_picture = self.shown.is_some();
+        let up_to_date = self.is_up_to_date();
         match command {
             Command::Previous => return self.leave(Next::Step(-1)),
             Command::Next => return self.leave(Next::Step(1)),
@@ -758,7 +800,7 @@ impl App {
             Command::RotateLeft => self.push(Op::Rotate(Turn::Left)),
             Command::RotateRight => self.push(Op::Rotate(Turn::Right)),
             Command::Undo => self.undo(),
-            Command::Crop if has_picture && !self.saving && self.slideshow.is_none() => {
+            Command::Crop if up_to_date && !self.saving && self.slideshow.is_none() => {
                 let size = self.natural()?;
                 self.view = View::default();
                 self.crop = Some(CropMode {
@@ -1167,6 +1209,12 @@ impl App {
 
 /// Runs work that opens windows or changes this one. The state must not be borrowed here.
 fn perform(window: HWND, effect: Effect) {
+    with_app(|app| app.busy += 1);
+    perform_all(window, effect);
+    with_app(|app| app.busy = app.busy.saturating_sub(1));
+}
+
+fn perform_all(window: HWND, effect: Effect) {
     let mut effect = Some(effect);
     while let Some(current) = effect.take() {
         effect = match current {
@@ -1212,15 +1260,16 @@ fn show_error(window: HWND, error: &ViewerError) {
 }
 
 fn save_as(window: HWND, format: Option<Format>, suffix: &str, next: Option<Next>) {
-    let Some(Some(path)) = with_app(|app| app.path.clone()) else {
+    let Some(Some(edited)) = with_app(|app| app.edited()) else {
         return;
     };
+    let path = &edited.path;
     let format = format
-        .or_else(|| Format::from_path(&path))
+        .or_else(|| Format::from_path(path))
         .unwrap_or(Format::Jpeg);
-    match dialogs::save(window, &path, format, suffix) {
+    match dialogs::save(window, path, format, suffix) {
         Ok(Some(choice)) => {
-            with_app(|app| app.begin_save(choice, next));
+            with_app(|app| app.begin_save(edited, choice, next));
         }
         Ok(None) => {}
         Err(error) => show_error(window, &error),
@@ -1253,23 +1302,24 @@ fn perform_command(window: HWND, command: Command) -> Option<Effect> {
             save_as(window, Some(other), "", None);
         }
         Command::Overwrite => {
-            let path = with_app(|app| app.path.clone()).flatten()?;
-            let Some(format) = Format::from_path(&path) else {
+            let edited = with_app(|app| app.edited()).flatten()?;
+            let Some(format) = Format::from_path(&edited.path) else {
                 dialogs::message(window, t().cannot_overwrite, MB_OK | MB_ICONINFORMATION);
                 return None;
             };
-            if with_app(|app| is_dirty(&app.ops)) == Some(true)
-                && dialogs::confirm(window, t().ask_overwrite)
-            {
+            if is_dirty(&edited.ops) && dialogs::confirm(window, t().ask_overwrite) {
                 let choice = dialogs::SaveChoice {
-                    path,
-                    format,
-                    quality: 0.95,
+                    path: edited.path.clone(),
+                    output: Output {
+                        format,
+                        quality: 0.95,
+                        keep_details: true,
+                    },
                 };
-                with_app(|app| app.begin_save(choice, None));
+                with_app(|app| app.begin_save(edited, choice, None));
             }
         }
-        Command::Delete => recycle_current(window),
+        Command::Delete => return recycle_current(window),
         Command::MakeDefault => {
             let result = std::env::current_exe()
                 .map_err(ViewerError::from)
@@ -1294,29 +1344,39 @@ fn perform_command(window: HWND, command: Command) -> Option<Effect> {
     None
 }
 
-fn recycle_current(window: HWND) {
-    let Some(Some(path)) = with_app(|app| app.path.clone()) else {
-        return;
-    };
+fn recycle_current(window: HWND) -> Option<Effect> {
+    let path = with_app(|app| app.path.clone()).flatten()?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     if !dialogs::confirm(window, &format!("{}\n\n{name}", t().ask_delete)) {
-        return;
+        return None;
     }
     match shell::recycle(window, &path) {
-        Ok(true) => {
-            with_app(App::on_recycled);
-        }
+        Ok(true) => return with_app(|app| app.on_recycled(&path)).flatten(),
         Ok(false) => {}
         Err(error) => show_error(window, &error),
     }
+    None
 }
 
 impl App {
-    fn on_recycled(&mut self) {
+    fn edited(&self) -> Option<Edited> {
+        Some(Edited {
+            path: self.path.clone()?,
+            ops: self.ops.clone(),
+        })
+    }
+
+    fn on_recycled(&mut self, gone: &Path) -> Option<Effect> {
+        let next = self.folder.remove(gone).map(Path::to_path_buf);
+        if self.path.as_deref() != Some(gone) {
+            self.update_title();
+            return None;
+        }
         self.ops.clear();
         self.shown = None;
-        if let Some(next) = self.folder.remove_current().map(Path::to_path_buf) {
-            return self.show_path(next);
+        if let Some(next) = next {
+            self.show_path(next);
+            return None;
         }
         self.path = None;
         self.error = None;
@@ -1325,6 +1385,7 @@ impl App {
         self.loader.request(None, Vec::new());
         self.update_title();
         self.invalidate();
+        self.stop_slideshow()
     }
 }
 
@@ -1376,6 +1437,30 @@ fn set_fullscreen(window: HWND, on: bool) {
         }
     }
     with_app(App::on_resize);
+}
+
+/// Keeps a full-screen window covering its monitor after the monitor or its size changed.
+fn cover_monitor(window: HWND) {
+    if with_app(|app| app.windowed.is_some()) != Some(true) {
+        return;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut now = RECT::default();
+    // SAFETY: both structs are live locals; the window belongs to this thread.
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let known = GetMonitorInfoW(monitor, &mut info).as_bool()
+            && GetWindowRect(window, &mut now).is_ok();
+        let r = info.rcMonitor;
+        if known && now != r {
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(window, None, r.left, r.top, w, h, flags);
+        }
+    }
 }
 
 /// Shows the menu at `at` (window coordinates) and returns the chosen command.
@@ -1539,10 +1624,17 @@ unsafe extern "system" fn window_proc(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            cover_monitor(window);
+            return LRESULT(0);
+        }
+        // Win+Shift+Arrow moves even a full-screen window to another monitor.
+        WM_MOVE => {
+            cover_monitor(window);
             return LRESULT(0);
         }
         // Moving to a larger monitor may need a more detailed picture.
         WM_EXITSIZEMOVE | WM_DISPLAYCHANGE => {
+            cover_monitor(window);
             with_app(App::refresh);
             None
         }
@@ -1622,8 +1714,8 @@ unsafe extern "system" fn window_proc(
         }
         WM_DROPFILES => dropped_file(HDROP(wparam.0 as _))
             .and_then(resolve)
-            .and_then(|path| with_app(|app| app.leave(Next::Open(path)))),
-        WM_CLOSE => with_app(|app| app.leave(Next::Close)),
+            .and_then(|path| with_app(|app| app.leave_unless_busy(Next::Open(path)))),
+        WM_CLOSE => with_app(|app| app.leave_unless_busy(Next::Close)),
         WM_DESTROY => {
             // SAFETY: ends the message loop of this thread.
             unsafe { PostQuitMessage(0) };

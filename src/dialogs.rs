@@ -14,12 +14,12 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
-use crate::error::Result;
+use crate::error::{Result, ViewerError};
 use crate::folder::EXTENSIONS;
 use crate::geom::Size;
 use crate::i18n::t;
 use crate::pixels::checked_len;
-use crate::save::Format;
+use crate::save::{Format, Output};
 use crate::shell::APP_NAME;
 
 pub fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -80,12 +80,12 @@ pub fn open(owner: HWND) -> Result<Option<PathBuf>> {
 
 pub struct SaveChoice {
     pub path: PathBuf,
-    pub format: Format,
-    pub quality: f32,
+    pub output: Output,
 }
 
 const QUALITY_GROUP: u32 = 200;
 const QUALITY_BOX: u32 = 201;
+const PRIVATE_BOX: u32 = 202;
 const QUALITIES: [u32; 5] = [70, 80, 90, 95, 100];
 
 /// Save dialog with a format list and JPEG quality. Windows asks before replacing a file.
@@ -142,21 +142,25 @@ pub fn save(
         }
         custom.SetSelectedControlItem(QUALITY_BOX, 95)?;
         custom.EndVisualGroup()?;
+        custom.AddCheckButton(PRIVATE_BOX, &HSTRING::from(t().remove_details), false)?;
 
         if unless_cancelled(dialog.Show(Some(owner)))?.is_none() {
             return Ok(None);
         }
         let path = path_of(&dialog.GetResult()?)?;
-        let chosen = (dialog.GetFileTypeIndex()? as usize).saturating_sub(1);
-        // A typed extension wins over the list, so "x.png" is never filled with JPEG data.
-        let format = Format::from_path(&path)
-            .or(Format::ALL.get(chosen).copied())
-            .unwrap_or(format);
+        // The name decides, so "x.png" is never filled with JPEG data. Windows adds the extension
+        // of the chosen type when none was typed.
+        let format = Format::from_path(&path).ok_or(ViewerError::Unsupported)?;
         let quality = custom.GetSelectedControlItem(QUALITY_BOX).unwrap_or(95) as f32 / 100.0;
         Ok(Some(SaveChoice {
             path,
-            format,
-            quality,
+            output: Output {
+                format,
+                quality,
+                keep_details: !custom
+                    .GetCheckButtonState(PRIVATE_BOX)
+                    .is_ok_and(|on| on.as_bool()),
+            },
         }))
     }
 }

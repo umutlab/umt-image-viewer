@@ -50,6 +50,7 @@ texts! {
     saved: "Kaydedildi", "Saved";
     edited_suffix: "düzenlendi", "edited";
     quality: "JPEG kalitesi:", "JPEG quality:";
+    remove_details: "Konum ve çekim bilgilerini kaldır", "Remove location and camera details";
     pictures: "Resimler", "Pictures";
     width: "Genişlik (piksel):", "Width (pixels):";
     height: "Yükseklik (piksel):", "Height (pixels):";

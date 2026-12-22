@@ -17,8 +17,8 @@ fn newer_request_replaces_waiting_ones() {
     let mut q = Queue::default();
     q.set(Some(req("a")), vec![req("b"), req("c")]);
     q.set(Some(req("d")), vec![req("e")]);
-    assert_eq!(q.take(true), Some(req("d")));
-    assert_eq!(q.take(true), Some(req("e")));
+    assert_eq!(q.take(true), Some((req("d"), false)));
+    assert_eq!(q.take(true), Some((req("e"), true)));
     assert_eq!(q.take(true), None);
 }
 
@@ -27,19 +27,19 @@ fn preloading_never_occupies_the_reserved_worker() {
     let mut q = Queue::default();
     q.set(None, vec![req("b")]);
     assert_eq!(q.take(false), None);
-    assert_eq!(q.take(true), Some(req("b")));
+    assert_eq!(q.take(true), Some((req("b"), true)));
 }
 
 #[test]
 fn picture_already_being_loaded_is_not_loaded_twice() {
     let mut q = Queue::default();
     q.set(Some(req("a")), vec![req("b")]);
-    let running = q.take(true).unwrap();
+    let (running, _) = q.take(true).unwrap();
     q.set(Some(req("a")), vec![req("a"), req("c")]);
-    assert_eq!(q.take(true), Some(req("c")));
+    assert_eq!(q.take(true), Some((req("c"), true)));
     q.finish(&running);
     q.set(Some(req("a")), vec![]);
-    assert_eq!(q.take(false), Some(req("a")));
+    assert_eq!(q.take(false), Some((req("a"), false)));
 }
 
 #[test]
@@ -66,4 +66,20 @@ fn loader_reports_pictures_and_errors() {
         loader.wait(Duration::from_secs(20)),
         Some(Event::Loaded(_, Err(_)))
     ));
+}
+
+#[test]
+fn a_skipped_preload_is_not_lost_when_the_user_reaches_it() {
+    let mut q = Queue::default();
+    q.set(Some(req("a")), vec![req("big")]);
+    q.take(false).unwrap();
+    let (big, preload) = q.take(true).unwrap();
+    assert!(preload);
+    // Nobody waits for it: it may be skipped.
+    assert!(q.skip(&big));
+    // The user steps onto it while it is being looked at: it must be loaded after all.
+    q.set(None, vec![req("big")]);
+    let (big, _) = q.take(true).unwrap();
+    q.set(Some(req("big")), vec![]);
+    assert!(!q.skip(&big));
 }

@@ -14,12 +14,12 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::codec::{Loaded, load_view};
+use crate::codec::{Loaded, is_light, load_view};
 use crate::error::Result;
 use crate::folder::Folder;
 use crate::geom::Size;
 use crate::pixels::Op;
-use crate::save::{Format, save};
+use crate::save::{Output, save};
 
 /// Posted to the window whenever an event is ready to be collected.
 pub const WM_EVENT: u32 = WM_APP + 1;
@@ -43,6 +43,8 @@ pub struct Queue {
     current: Option<Request>,
     preload: VecDeque<Request>,
     running: Vec<Request>,
+    /// What the user is looking at or waiting for.
+    wanted: Option<Request>,
     closed: bool,
 }
 
@@ -51,16 +53,28 @@ impl Queue {
     pub fn set(&mut self, current: Option<Request>, preload: Vec<Request>) {
         let idle = |r: &Request| !self.running.contains(r);
         self.preload = preload.into_iter().filter(idle).collect();
+        self.wanted.clone_from(&current);
         self.current = current.filter(idle);
     }
 
-    pub fn take(&mut self, may_preload: bool) -> Option<Request> {
-        let next = match self.current.take() {
-            None if may_preload => self.preload.pop_front(),
-            other => other,
-        }?;
+    /// The next request and whether it is only a preload.
+    pub fn take(&mut self, may_preload: bool) -> Option<(Request, bool)> {
+        let (next, preload) = match self.current.take() {
+            Some(current) => (current, false),
+            None if may_preload => (self.preload.pop_front()?, true),
+            None => return None,
+        };
         self.running.push(next.clone());
-        Some(next)
+        Some((next, preload))
+    }
+
+    /// Gives up on a preload. False if the user is waiting for it by now, so it must be loaded.
+    pub fn skip(&mut self, request: &Request) -> bool {
+        if self.wanted.as_ref() == Some(request) {
+            return false;
+        }
+        self.finish(request);
+        true
     }
 
     pub fn finish(&mut self, request: &Request) {
@@ -148,9 +162,9 @@ impl Loader {
         self.spawn(move || Event::Folder(Folder::scan(&current)));
     }
 
-    pub fn save(&self, src: PathBuf, ops: Vec<Op>, dst: PathBuf, format: Format, quality: f32) {
+    pub fn save(&self, src: PathBuf, ops: Vec<Op>, dst: PathBuf, output: Output) {
         self.spawn(move || {
-            let result = save(&src, &ops, &dst, format, quality);
+            let result = save(&src, &ops, &dst, output);
             Event::Saved(dst, result)
         });
     }
@@ -171,12 +185,12 @@ impl Drop for Loader {
 fn work(shared: &Shared, sender: &Sender<Event>, may_preload: bool) {
     loop {
         let mut queue = shared.lock();
-        let request = loop {
+        let (request, preload) = loop {
             if queue.closed {
                 return;
             }
-            if let Some(request) = queue.take(may_preload) {
-                break request;
+            if let Some(next) = queue.take(may_preload) {
+                break next;
             }
             queue = shared
                 .wake
@@ -184,6 +198,10 @@ fn work(shared: &Shared, sender: &Sender<Event>, may_preload: bool) {
                 .unwrap_or_else(PoisonError::into_inner);
         };
         drop(queue);
+        // A giant file that merely lies next to the open one should not cost memory.
+        if preload && !is_light(&request.path) && shared.lock().skip(&request) {
+            continue;
+        }
         let result = load_view(&request.path, &request.ops, request.bound);
         shared.lock().finish(&request);
         shared.send(sender, Event::Loaded(request, result));

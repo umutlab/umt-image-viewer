@@ -20,6 +20,8 @@ use crate::pixels::{MAX_PIXELS, Op, Pixels, checked_len, zeroed};
 
 /// Largest source accepted for a scaled-down view (streamed, never held in full).
 const MAX_SOURCE_PIXELS: u64 = MAX_PIXELS * 4;
+/// Largest neighbour loaded in advance.
+const MAX_PRELOAD_PIXELS: u64 = 1 << 27;
 const EXIF_SRGB: u32 = 1;
 
 /// A picture ready to draw: premultiplied pixels plus the full size they represent.
@@ -363,6 +365,12 @@ pub(crate) fn render_full(source: &Source, ops: &[Op]) -> Result<Pixels> {
     ops.iter()
         .try_fold(source.size(), |size, op| op.output_size(size))?;
     apply(source.decode(None)?, ops)
+}
+
+/// Whether a picture is small enough to load before anyone asked for it. Reads the header only.
+pub fn is_light(path: &Path) -> bool {
+    Source::open(path)
+        .is_ok_and(|s| u64::from(s.raw_size.0) * u64::from(s.raw_size.1) <= MAX_PRELOAD_PIXELS)
 }
 
 /// Edited picture scaled to fit `bound`, premultiplied and ready to draw.
